@@ -1,0 +1,72 @@
+# Aktualizace variants.json ve větvi `data` (web ho bere z jsDelivru @data).
+# - cron každých 15 minut = záloha (GitHub plánované běhy někdy zpozdí, nevadí),
+# - workflow_dispatch = okamžité spuštění z n8n po webhooku Shoptetu (nebo ručně v záložce Actions).
+# Nahrává jen při změně dat. Klíče: SHOPTET_TOKEN_PROD a SHOPTET_TOKEN_TEST v Settings → Secrets; zápis do repa vestavěným tokenem.
+name: variants.json
+
+on:
+  schedule:
+    - cron: "4,19,34,49 * * * *" # každých 15 min, mimo celé hodiny (tehdy je GitHub přetížený)
+  workflow_dispatch:
+
+permissions:
+  contents: write # jen zápis souborů (commit do větve data)
+  actions: read # zjistit výsledek předchozího běhu (upozornění do Slacku jen při změně stavu)
+
+# Dávka webhooků (úprava produktu jich pošle víc) → běží jeden, nejvýš jeden další čeká, zbytek se sloučí.
+concurrency:
+  group: variants
+  cancel-in-progress: false
+
+jobs:
+  aktualizace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_CHROAST }} # prázdné = bez upozornění
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/ci/requirements.txt
+
+      - run: pip install -r scripts/ci/requirements.txt
+
+      - name: Produkce (chroast.cz)
+        run: python3 scripts/ci/chroast_variants.py --eshop produkce
+        env:
+          SHOPTET_TOKEN_PROD: ${{ secrets.SHOPTET_TOKEN_PROD }}
+          GITHUB_TOKEN_CHROAST: ${{ github.token }}
+
+      - name: Test (823520)
+        if: always()
+        run: python3 scripts/ci/chroast_variants.py
+        env:
+          SHOPTET_TOKEN_TEST: ${{ secrets.SHOPTET_TOKEN_TEST }}
+          GITHUB_TOKEN_CHROAST: ${{ github.token }}
+
+      # Slack jen při změně stavu: první chyba po úspěchu, a pak „opraveno“ – ne každých 15 minut.
+      - name: Upozornění do Slacku
+        if: always() && env.SLACK_WEBHOOK_URL != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAV: ${{ job.status }}
+          ODKAZ: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          predchozi=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/variants.yml/runs?status=completed&per_page=10" \
+            --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID) | select(.conclusion == \"success\" or .conclusion == \"failure\")][0].conclusion // \"\"")
+          if [ "$STAV" = "failure" ] && [ "$predchozi" != "failure" ]; then
+            text="⚠️ Chroast: aktualizace variants.json selhala (ceny a dostupnost na kartách se neaktualizují). $ODKAZ"
+          elif [ "$STAV" = "success" ] && [ "$predchozi" = "failure" ]; then
+            text="✅ Chroast: aktualizace variants.json zase funguje. $ODKAZ"
+          else
+            exit 0
+          fi
+          curl -sS --fail -X POST -H 'Content-type: application/json' \
+            --data "$(jq -n --arg t "$text" '{text: $t}')" "$SLACK_WEBHOOK_URL" > /dev/null
